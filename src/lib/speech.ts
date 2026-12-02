@@ -14,6 +14,16 @@ const deepseekSpeech: SpeechBridge = {
   speechStart: (options) => fishSpeech.speechStart({ ...options, maxMs: DEEPSEEK_RECORDING_MAX_MS }),
 };
 
+/** Quiet after speech that sends what was said so far to be heard, while dictation in a browser tab goes on. */
+export const DICTATION_PAUSE_MS = 800;
+/** The longest piece of browser dictation heard at once, for someone who speaks without pausing. */
+export const DICTATION_PIECE_MAX_MS = 15_000;
+
+const piecewiseSpeech: SpeechBridge = {
+  ...fishSpeech,
+  speechStart: (options) => fishSpeech.speechStart({ ...options, segmentMs: DICTATION_PAUSE_MS, segmentMaxMs: DICTATION_PIECE_MAX_MS }),
+};
+
 /** DeepSeek voice also hears through DeepSeek, on every computer that can listen at all. */
 const deepseekHears = (config: ConfigStatus | null | undefined) => config?.tts?.provider === "deepseek";
 
@@ -51,7 +61,8 @@ export function speechBridge(config: ConfigStatus | null | undefined): SpeechBri
 }
 
 /** The page's recorder hears a clip only at its end, so stopping the mic must finish it. */
-export const recordsClips = (bridge: SpeechBridge | Window["ogb"]) => bridge === fishSpeech || bridge === deepseekSpeech;
+export const recordsClips = (bridge: SpeechBridge | Window["ogb"]) =>
+  bridge === fishSpeech || bridge === deepseekSpeech || bridge === piecewiseSpeech;
 
 /** Stops whichever bridge is listening, for a caller that cannot know which one started. */
 export function stopListening(): void {
@@ -102,7 +113,7 @@ export const composerListensHere = (capabilities: DesktopCapabilities, config: C
 /** The speech bridge the message box dictates through. */
 export function composerSpeechBridge(config: ConfigStatus | null | undefined): SpeechBridge | Window["ogb"] {
   if (!browserDictation(desktopCapabilitiesNow(), config)) return speechBridge(config);
-  return deepseekHears(config) ? deepseekSpeech : fishSpeech;
+  return deepseekHears(config) ? deepseekSpeech : piecewiseSpeech;
 }
 
 /** The note a call shows when the desktop helper stops listening with an error. A call has no text field, so a

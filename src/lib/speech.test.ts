@@ -206,7 +206,8 @@ describe("dictation in a browser tab", () => {
     withMic(true);
     for (const config of [openaiAi, openaiImage, savedFish]) {
       expect(composerListensHere(browser(), config)).toBe(true);
-      expect(composerSpeechBridge(config)).toBe(fishSpeech);
+      expect(recordsClips(composerSpeechBridge(config))).toBe(true);
+      expect(composerSpeechBridge(config)).not.toBe(fishSpeech);
     }
     expect(composerListensHere(browser(), null)).toBe(false);
   });

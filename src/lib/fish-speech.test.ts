@@ -261,4 +261,93 @@ describe("Fish Audio listener", () => {
     await settle();
     expect(ends).toEqual([{ code: 1, reason: "transcribe-failed", message: "Fish Audio rejected that API key." }]);
   });
+
+  describe("dictation heard in pieces", () => {
+    const pieces = { segmentMs: 800, segmentMaxMs: 15_000 };
+    const paths = () => sent.api.mock.calls.map(([path]) => path as string);
+
+    it("hears each phrase at its pause while still listening, with what came before as context", async () => {
+      sent.api.mockResolvedValueOnce({ text: "preciso de um resumo" }).mockResolvedValueOnce({ text: "separado por região" });
+      await fishSpeech.speechStart(pieces);
+      feed(loud, 5);
+      feed(quiet, 14);
+      await settle();
+      expect(paths()).toEqual(["/api/tts/transcribe"]);
+      expect(lines).toEqual([{ partial: true, text: "preciso de um resumo" }]);
+      expect(tracksStopped).toBe(0);
+      feed(loud, 5);
+      feed(quiet, 14);
+      await settle();
+      expect(paths()[1]).toBe(`/api/tts/transcribe?prompt=${encodeURIComponent("preciso de um resumo")}`);
+      expect(lines.at(-1)).toEqual({ partial: true, text: "preciso de um resumo separado por região" });
+      await fishSpeech.speechFinish();
+      await settle();
+      expect(sent.api).toHaveBeenCalledTimes(2);
+      expect(lines.at(-1)).toEqual({ partial: false, text: "preciso de um resumo separado por região" });
+      expect(ends).toEqual([{ code: 0, reason: "completed" }]);
+      expect(tracksStopped).toBe(1);
+    });
+
+    it("keeps the order things were said in when an earlier piece is heard last", async () => {
+      let first!: (value: { text: string }) => void;
+      sent.api.mockImplementationOnce(() => new Promise((resolve) => { first = resolve; })).mockResolvedValueOnce({ text: "two" });
+      await fishSpeech.speechStart(pieces);
+      feed(loud, 5);
+      feed(quiet, 14);
+      feed(loud, 5);
+      await fishSpeech.speechFinish();
+      await settle();
+      expect(sent.api).toHaveBeenCalledOnce();
+      first({ text: "one" });
+      await settle();
+      expect(lines).toEqual([{ partial: true, text: "one" }, { partial: true, text: "one two" }, { partial: false, text: "one two" }]);
+      expect(ends).toEqual([{ code: 0, reason: "completed" }]);
+    });
+
+    it("cuts someone who never pauses at the longest piece", async () => {
+      await fishSpeech.speechStart(pieces);
+      feed(loud, Math.ceil(15_000 / FRAME_MS) + 1);
+      await settle();
+      expect(sent.api).toHaveBeenCalledOnce();
+      expect(tracksStopped).toBe(0);
+    });
+
+    it("ends with the server's message and keeps no microphone when a piece fails", async () => {
+      sent.api.mockResolvedValueOnce({ text: "one" }).mockRejectedValueOnce(new ApiError("OpenAI refused the transcription.", 409));
+      await fishSpeech.speechStart(pieces);
+      feed(loud, 5);
+      feed(quiet, 14);
+      feed(loud, 5);
+      feed(quiet, 14);
+      await settle();
+      expect(lines).toEqual([{ partial: true, text: "one" }]);
+      expect(ends).toEqual([{ code: 1, reason: "transcribe-failed", message: "OpenAI refused the transcription." }]);
+      expect(tracksStopped).toBe(1);
+    });
+
+    it("emits nothing more once stopped, even for a piece in flight", async () => {
+      let first!: (value: { text: string }) => void;
+      sent.api.mockImplementationOnce(() => new Promise((resolve) => { first = resolve; }));
+      await fishSpeech.speechStart(pieces);
+      feed(loud, 5);
+      feed(quiet, 14);
+      await settle();
+      expect((sent.api.mock.calls[0]![1] as { signal: AbortSignal }).signal.aborted).toBe(false);
+      await fishSpeech.speechStop();
+      expect((sent.api.mock.calls[0]![1] as { signal: AbortSignal }).signal.aborted).toBe(true);
+      first({ text: "late" });
+      await settle();
+      expect(lines).toEqual([]);
+      expect(ends).toEqual([]);
+    });
+
+    it("leaves call turns whole", async () => {
+      await fishSpeech.speechStart({ endpointMs: 850, ...pieces });
+      feed(loud, 5);
+      feed(quiet, 14);
+      await settle();
+      expect(sent.api).toHaveBeenCalledOnce();
+      expect(lines).toEqual([{ partial: true, text: "…" }, { partial: false, text: "hello bot" }]);
+    });
+  });
 });

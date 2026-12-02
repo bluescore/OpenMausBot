@@ -88,21 +88,38 @@ describe("transcribe route", () => {
     expect((answers[0]![1] as { error: string }).error).toContain("Fish Audio or ElevenLabs key");
   });
 
-  it("hears through OpenAI Whisper with the AI key, else the image key, when no voice key is saved", async () => {
-    const seen: Array<{ url: string; auth: string | null; model: unknown; language: unknown; file: unknown }> = [];
+  it("hears through OpenAI gpt-transcribe with the AI key, else the image key, with the language and context", async () => {
+    const seen: Array<Record<string, unknown>> = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
       const form = init.body as FormData;
-      seen.push({ url, auth: new Headers(init.headers).get("authorization"), model: form.get("model"), language: form.get("language"), file: form.get("file") });
-      return new Response(JSON.stringify({ text: " olá mundo " }), { status: 200 });
+      seen.push({ url, auth: new Headers(init.headers).get("authorization"), model: form.get("model"), languages: form.getAll("languages[]"),
+        language: form.get("language"), prompt: form.get("prompt"), file: form.get("file") });
+      return new Response(JSON.stringify({ text: " olá mundo ", languages: [{ code: "pt" }] }), { status: 200 });
     }));
     const both = { openai: { key: "sk-ai" }, imageGen: { key: "sk-img" }, tts: { hearLanguage: "pt" } } as AppConfig;
-    expect((await call("POST", "/api/tts/transcribe", {}, both, upload(Buffer.from("RIFF")))).answers).toEqual([[200, { text: "olá mundo" }]]);
-    const imageOnly = { imageGen: { key: "sk-img" }, tts: { hearLanguage: "yue" } } as AppConfig;
+    const said = await call("POST", `/api/tts/transcribe?prompt=${encodeURIComponent("antes disso")}`, {}, both, upload(Buffer.from("RIFF")));
+    expect(said.answers).toEqual([[200, { text: "olá mundo" }]]);
+    const imageOnly = { imageGen: { key: "sk-img" } } as AppConfig;
     expect((await call("POST", "/api/tts/transcribe", {}, imageOnly, upload(Buffer.from("RIFF")))).answers).toEqual([[200, { text: "olá mundo" }]]);
+    const url = "https://api.openai.com/v1/audio/transcriptions";
     expect(seen).toEqual([
-      { url: "https://api.openai.com/v1/audio/transcriptions", auth: "Bearer sk-ai", model: "whisper-1", language: "pt", file: expect.any(Blob) },
-      { url: "https://api.openai.com/v1/audio/transcriptions", auth: "Bearer sk-img", model: "whisper-1", language: null, file: expect.any(Blob) },
+      { url, auth: "Bearer sk-ai", model: "gpt-transcribe", languages: ["pt"], language: null, prompt: "antes disso", file: expect.any(Blob) },
+      { url, auth: "Bearer sk-img", model: "gpt-transcribe", languages: [], language: null, prompt: null, file: expect.any(Blob) },
     ]);
+  });
+
+  it("hears the audio again without the context when OpenAI refuses the prompt", async () => {
+    const prompts: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      const prompt = (init.body as FormData).get("prompt");
+      prompts.push(prompt);
+      return prompt ? new Response(JSON.stringify({ error: { message: "prompt too long" } }), { status: 400 })
+        : new Response(JSON.stringify({ text: "ok" }), { status: 200 });
+    }));
+    const long = "x".repeat(1000);
+    const { answers } = await call("POST", `/api/tts/transcribe?prompt=${long}`, {}, { openai: { key: "sk-ai" } } as AppConfig, upload(Buffer.from("RIFF")));
+    expect(answers).toEqual([[200, { text: "ok" }]]);
+    expect(prompts).toEqual(["x".repeat(400), null]);
   });
 
   it("keeps a saved voice key ahead of OpenAI", async () => {

@@ -135,7 +135,9 @@ export function createTtsRoutes(deps: TtsRouteDeps): RouteHandler {
         const text = deepseekKey
           ? await deepseek.transcribe(audio, deepseekKey, controller.signal)
           : key ? await fish.transcribe(audio, mime, key)
-          : openaiKey ? await openai.transcribe(audio, mime, openaiKey, whisperLanguage(cfg.tts?.hearLanguage), controller.signal)
+          : openaiKey ? await openai.transcribe(audio, mime, openaiKey, {
+            language: cfg.tts?.hearLanguage || undefined, prompt: url.searchParams.get("prompt") ?? undefined, signal: controller.signal,
+          })
           : await elevenlabs.transcribe(audio, mime, eleven!.token, eleven!.api, scribeChosen ? cfg.tts?.hearLanguage : undefined);
         if (controller.signal.aborted) return;
         return json(res, 200, { text });
@@ -151,9 +153,4 @@ export function createTtsRoutes(deps: TtsRouteDeps): RouteHandler {
     }
     return PASS;
   };
-}
-
-/** Whisper takes ISO 639-1 codes only; a three-letter code is left for it to detect. */
-function whisperLanguage(code: string | undefined): string | undefined {
-  return code && code.length === 2 ? code : undefined;
 }

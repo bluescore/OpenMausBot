@@ -3,8 +3,10 @@
 import { api, ApiError } from "@/state/api";
 import { t } from "./i18n";
 
-/** `maxMs`: the longest one manual recording runs before it is heard; call turns keep their own cap. */
-type StartOptions = { endpointMs?: number; maxMs?: number };
+/** `maxMs`: the longest one manual recording runs before it is heard; call turns keep their own cap. `segmentMs`: a
+ * manual recording is heard in pieces, each cut at that much quiet after speech or at `segmentMaxMs`, and the text grows
+ * as each piece is heard. */
+type StartOptions = { endpointMs?: number; maxMs?: number; segmentMs?: number; segmentMaxMs?: number };
 export type SpeechBridge = Required<
   Pick<NonNullable<Window["ogb"]>, "speechStop" | "speechFinish" | "onSpeechTranscript" | "onSpeechEnd">
 > & { speechStart(options?: StartOptions): Promise<void> };
@@ -21,6 +23,8 @@ const TAIL_MS = 400;
 const CALL_TURN_MAX_MS = 60_000;
 const MANUAL_MAX_MS = 5 * 60_000;
 const UPLOAD_TIMEOUT_MS = 70_000;
+/** The tail of the text heard so far that goes with the next piece as context. */
+const SEGMENT_PROMPT_CHARS = 400;
 
 export function rms(frame: Float32Array): number {
   let sum = 0;
@@ -31,8 +35,8 @@ export function rms(frame: Float32Array): number {
 export type Heard = "waiting" | "speaking" | "done";
 
 /** `endpointMs` set: quiet that long after speech ends the turn. Unset: only the cap ends it. */
-export function createEndpointer(endpointMs: number | undefined, frameMs = FRAME_MS, manualMaxMs = MANUAL_MAX_MS) {
-  const cap = endpointMs === undefined ? manualMaxMs : CALL_TURN_MAX_MS;
+export function createEndpointer(endpointMs: number | undefined, frameMs = FRAME_MS, manualMaxMs = MANUAL_MAX_MS, turnMaxMs = CALL_TURN_MAX_MS) {
+  const cap = endpointMs === undefined ? manualMaxMs : turnMaxMs;
   let loud = 0;
   let quiet = 0;
   let elapsed = 0;
@@ -104,8 +108,11 @@ type Mic = { stream: MediaStream; context: AudioContext; source: MediaStreamAudi
 type Session =
   | { phase: "idle" }
   | { phase: "opening" }
-  | { phase: "listening"; mic: Mic; clip: ReturnType<typeof createClip> }
+  | { phase: "listening"; mic: Mic; clip: ReturnType<typeof createClip>; pieces?: Pieces }
   | { phase: "transcribing"; abort: AbortController };
+
+/** A recording heard in pieces: each one waits for the one before, so the text grows in the order it was said. */
+type Pieces = { heard: string; queue: Promise<void>; abort: AbortController };
 
 const transcriptListeners = new Set<(line: Line) => void>();
 const endListeners = new Set<(info: End) => void>();
@@ -127,7 +134,10 @@ function release(mic: Mic) {
 
 function teardown() {
   generation += 1;
-  if (session.phase === "listening") release(session.mic);
+  if (session.phase === "listening") {
+    release(session.mic);
+    session.pieces?.abort.abort();
+  }
   if (session.phase === "transcribing") session.abort.abort();
   session = { phase: "idle" };
 }
@@ -160,9 +170,45 @@ async function upload(gen: number, frames: Float32Array[], abort: AbortControlle
   }
 }
 
+function hearPiece(gen: number, pieces: Pieces, frames: Float32Array[]) {
+  pieces.queue = pieces.queue.then(async () => {
+    if (gen !== generation) return;
+    try {
+      const prompt = pieces.heard.slice(-SEGMENT_PROMPT_CHARS);
+      const { text } = await api<{ text?: string }>(`/api/tts/transcribe${prompt ? `?prompt=${encodeURIComponent(prompt)}` : ""}`, {
+        method: "POST",
+        body: encodeWav(frames),
+        headers: { "content-type": "audio/wav" },
+        signal: pieces.abort.signal,
+        timeoutMs: UPLOAD_TIMEOUT_MS,
+      });
+      if (gen !== generation || !text?.trim()) return;
+      pieces.heard = pieces.heard ? `${pieces.heard} ${text.trim()}` : text.trim();
+      emitTranscript({ partial: true, text: pieces.heard });
+    } catch (error) {
+      if (gen !== generation) return;
+      teardown();
+      emitEnd({ code: 1, reason: "transcribe-failed", ...(error instanceof ApiError ? { message: error.message } : {}) });
+    }
+  });
+}
+
+function finishPieces(gen: number, mic: Mic, clip: ReturnType<typeof createClip>, pieces: Pieces) {
+  release(mic);
+  if (clip.spoke) hearPiece(gen, pieces, clip.frames());
+  session = { phase: "transcribing", abort: pieces.abort };
+  void pieces.queue.then(() => {
+    if (gen !== generation) return;
+    session = { phase: "idle" };
+    if (pieces.heard) emitTranscript({ partial: false, text: pieces.heard });
+    emitEnd(completed());
+  });
+}
+
 function finishCapture(gen: number) {
   if (gen !== generation || session.phase !== "listening") return;
-  const { mic, clip } = session;
+  const { mic, clip, pieces } = session;
+  if (pieces) return finishPieces(gen, mic, clip, pieces);
   release(mic);
   if (!clip.spoke) {
     session = { phase: "idle" };
@@ -195,24 +241,34 @@ export const fishSpeech: SpeechBridge = {
     if (gen !== generation) return release(mic);
     const endpointed = options?.endpointMs !== undefined;
     const hear = createEndpointer(options?.endpointMs, FRAME_MS, options?.maxMs);
-    const clip = createClip();
+    const segmentMs = endpointed ? undefined : options?.segmentMs;
+    const newPiece = () => createEndpointer(segmentMs, FRAME_MS, undefined, options?.segmentMaxMs);
+    const pieces: Pieces | undefined = segmentMs === undefined ? undefined : { heard: "", queue: Promise.resolve(), abort: new AbortController() };
+    let piece = newPiece();
     let announced = false;
+    const listening: Extract<Session, { phase: "listening" }> = { phase: "listening", mic, clip: createClip(), ...(pieces ? { pieces } : {}) };
     mic.processor.onaudioprocess = (event) => {
       if (gen !== generation) return;
       const frame = new Float32Array(event.inputBuffer.getChannelData(0));
       const level = rms(frame);
       const heard = hear(level);
-      clip.push(frame, level, heard);
+      const cut = pieces ? piece(level) : heard;
+      listening.clip.push(frame, level, cut === "done" && heard !== "done" ? "speaking" : cut);
       if (endpointed && !announced && heard !== "waiting") {
         announced = true;
         emitTranscript({ partial: true, text: "…" });
       }
-      if (heard === "done") finishCapture(gen);
+      if (heard === "done") return finishCapture(gen);
+      if (pieces && cut === "done") {
+        hearPiece(gen, pieces, listening.clip.frames());
+        listening.clip = createClip();
+        piece = newPiece();
+      }
     };
     mic.source.connect(mic.processor);
     mic.processor.connect(mic.context.destination);
     void mic.context.resume().catch(() => {});
-    session = { phase: "listening", mic, clip };
+    session = listening;
   },
   async speechStop() {
     teardown();
