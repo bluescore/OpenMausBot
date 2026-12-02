@@ -6,6 +6,7 @@ import { redactSecretsInText } from "../redact.ts";
 import * as elevenlabs from "../tts/elevenlabs.ts";
 import * as deepseek from "../tts/deepseek.ts";
 import * as fish from "../tts/fish.ts";
+import * as openai from "../tts/openai-transcribe.ts";
 import { voiceFailure } from "../tts/errors.ts";
 import * as tts from "../tts/index.ts";
 import { toUtterances, VOICE_FIRST_BLOCK_MAX_CHARS } from "../tts/speech-text.ts";
@@ -104,7 +105,8 @@ export function createTtsRoutes(deps: TtsRouteDeps): RouteHandler {
         req.resume();
         return json(res, 409, userError("serverError.voice.deepseekKeyRequired"));
       }
-      if (deepseekKey === null && !key && !eleven) {
+      const openaiKey = deepseekKey === null && !key && !eleven ? openai.openaiTranscribeKey(cfg) : null;
+      if (deepseekKey === null && !key && !eleven && !openaiKey) {
         req.resume();
         return json(res, 409, userError("serverError.voice.fishKeyRequired"));
       }
@@ -132,13 +134,16 @@ export function createTtsRoutes(deps: TtsRouteDeps): RouteHandler {
       try {
         const text = deepseekKey
           ? await deepseek.transcribe(audio, deepseekKey, controller.signal)
-          : key ? await fish.transcribe(audio, mime, key) : await elevenlabs.transcribe(audio, mime, eleven!.token, eleven!.api, scribeChosen ? cfg.tts?.hearLanguage : undefined);
+          : key ? await fish.transcribe(audio, mime, key)
+          : openaiKey ? await openai.transcribe(audio, mime, openaiKey, whisperLanguage(cfg.tts?.hearLanguage), controller.signal)
+          : await elevenlabs.transcribe(audio, mime, eleven!.token, eleven!.api, scribeChosen ? cfg.tts?.hearLanguage : undefined);
         if (controller.signal.aborted) return;
         return json(res, 200, { text });
       } catch (e) {
         if (controller.signal.aborted) return;
         const failure = voiceFailure(e);
         if (failure) return json(res, failure.status, failure.body);
+        if (e instanceof openai.OpenAiTranscribeError) return json(res, e.status, { error: e.message });
         return json(res, 502, { error: e instanceof Error ? e.message : String(e), ...userErrorFields(e) });
       } finally {
         res.off("close", cancel);
@@ -146,4 +151,9 @@ export function createTtsRoutes(deps: TtsRouteDeps): RouteHandler {
     }
     return PASS;
   };
+}
+
+/** Whisper takes ISO 639-1 codes only; a three-letter code is left for it to detect. */
+function whisperLanguage(code: string | undefined): string | undefined {
+  return code && code.length === 2 ? code : undefined;
 }

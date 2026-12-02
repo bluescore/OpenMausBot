@@ -4,7 +4,7 @@ import type { ConfigStatus } from "@/state/store";
 import { cacheDesktopCapabilities, initialDesktopCapabilities } from "./desktop";
 import { createEndpointer, fishSpeech } from "./fish-speech";
 import { t } from "./i18n";
-import { CALL_ENDPOINT_MS, callSpeechEndNote, fishListeningReady, listensHere, missingListenKey, recordsClips, scribeChosen, speechBridge } from "./speech";
+import { CALL_ENDPOINT_MS, callSpeechEndNote, composerListensHere, composerSpeechBridge, fishListeningReady, listensHere, missingListenKey, recordsClips, scribeChosen, speechBridge } from "./speech";
 
 const withDictation = (dictation: DesktopCapabilities["dictation"]): DesktopCapabilities =>
   ({ ...initialDesktopCapabilities(), dictation });
@@ -189,5 +189,52 @@ describe("call speech-end note", () => {
     expect(callSpeechEndNote("speech-not-authorized")).toBe("call.turns.speechNotAuthorized");
     expect(callSpeechEndNote("helper-start-failed")).toBe("composer.dictation.failed");
     expect(callSpeechEndNote(undefined)).toBe("composer.dictation.failed");
+  });
+});
+
+describe("dictation in a browser tab", () => {
+  const openaiAi = { openai: { configured: true } } as unknown as ConfigStatus;
+  const openaiImage = { savedKeys: { openaiImageApiKey: { configured: true } } } as unknown as ConfigStatus;
+  const browser = () => initialDesktopCapabilities();
+  const withMic = (secure: boolean) => {
+    vi.stubGlobal("window", {});
+    vi.stubGlobal("isSecureContext", secure);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn() } });
+  };
+
+  it("records in the page once an OpenAI key, AI or image, or a voice key is saved", () => {
+    withMic(true);
+    for (const config of [openaiAi, openaiImage, savedFish]) {
+      expect(composerListensHere(browser(), config)).toBe(true);
+      expect(composerSpeechBridge(config)).toBe(fishSpeech);
+    }
+    expect(composerListensHere(browser(), null)).toBe(false);
+  });
+
+  it("needs a secure page with a microphone", () => {
+    withMic(false);
+    expect(composerListensHere(browser(), openaiAi)).toBe(false);
+    vi.stubGlobal("isSecureContext", true);
+    vi.stubGlobal("navigator", {});
+    expect(composerListensHere(browser(), openaiAi)).toBe(false);
+  });
+
+  it("leaves calls as they were: a browser still does not take turns", () => {
+    withMic(true);
+    expect(listensHere(browser(), openaiAi)).toBe(false);
+    expect(speechBridge(openaiAi)).toBeUndefined();
+  });
+
+  it("does not let an OpenAI key stand in for the DeepSeek key while DeepSeek is the voice", () => {
+    withMic(true);
+    const deepseekNoKey = { tts: { provider: "deepseek" }, openai: { configured: true } } as unknown as ConfigStatus;
+    expect(composerListensHere(browser(), deepseekNoKey)).toBe(false);
+  });
+
+  it("changes nothing for the desktop app", () => {
+    const ogb = { speechStart: vi.fn() };
+    vi.stubGlobal("window", { ogb });
+    cacheDesktopCapabilities(withDictation(APPLE));
+    expect(composerSpeechBridge(openaiAi)).toBe(ogb);
   });
 });

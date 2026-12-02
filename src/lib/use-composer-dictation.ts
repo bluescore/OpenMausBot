@@ -3,7 +3,7 @@ import { useDesktopCapabilities } from "@/components/DesktopCapabilities";
 import { withOpenSettings } from "@/components/OpenSystemSettings";
 import { useStoreSelector } from "@/state/store-select";
 import { t } from "./i18n";
-import { listensHere, recordsClips, speechBridge } from "./speech";
+import { composerListensHere, composerSpeechBridge, recordsClips } from "./speech";
 
 export function useComposerDictation({ draftId, text, onText }: {
   draftId: string;
@@ -12,7 +12,7 @@ export function useComposerDictation({ draftId, text, onText }: {
 }) {
   const { capabilities } = useDesktopCapabilities();
   const config = useStoreSelector((state) => state.config);
-  const ready = listensHere(capabilities, config);
+  const ready = composerListensHere(capabilities, config);
   const configNow = useRef(config);
   configNow.current = config;
   const [recording, setRecording] = useState(false);
@@ -30,7 +30,7 @@ export function useComposerDictation({ draftId, text, onText }: {
   useEffect(() => {
     if (!recording) return;
     // Chosen once per recording, so a voice change mid-recording cannot stop or insert through another bridge.
-    const bridge = speechBridge(configNow.current);
+    const bridge = composerSpeechBridge(configNow.current);
     if (!bridge || session.current.draftId !== draftId) {
       setRecording(false);
       return;
@@ -89,7 +89,7 @@ export function useComposerDictation({ draftId, text, onText }: {
   }, [recording, draftId, onText]);
 
   const toggle = () => {
-    if (!ready || !speechBridge(config)) {
+    if (!ready || !composerSpeechBridge(config)) {
       setSpeechError(t("composer.dictation.unavailable"));
     } else if (recording) {
       if (finish.current) finish.current();

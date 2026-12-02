@@ -88,6 +88,37 @@ describe("transcribe route", () => {
     expect((answers[0]![1] as { error: string }).error).toContain("Fish Audio or ElevenLabs key");
   });
 
+  it("hears through OpenAI Whisper with the AI key, else the image key, when no voice key is saved", async () => {
+    const seen: Array<{ url: string; auth: string | null; model: unknown; language: unknown; file: unknown }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+      const form = init.body as FormData;
+      seen.push({ url, auth: new Headers(init.headers).get("authorization"), model: form.get("model"), language: form.get("language"), file: form.get("file") });
+      return new Response(JSON.stringify({ text: " olá mundo " }), { status: 200 });
+    }));
+    const both = { openai: { key: "sk-ai" }, imageGen: { key: "sk-img" }, tts: { hearLanguage: "pt" } } as AppConfig;
+    expect((await call("POST", "/api/tts/transcribe", {}, both, upload(Buffer.from("RIFF")))).answers).toEqual([[200, { text: "olá mundo" }]]);
+    const imageOnly = { imageGen: { key: "sk-img" }, tts: { hearLanguage: "yue" } } as AppConfig;
+    expect((await call("POST", "/api/tts/transcribe", {}, imageOnly, upload(Buffer.from("RIFF")))).answers).toEqual([[200, { text: "olá mundo" }]]);
+    expect(seen).toEqual([
+      { url: "https://api.openai.com/v1/audio/transcriptions", auth: "Bearer sk-ai", model: "whisper-1", language: "pt", file: expect.any(Blob) },
+      { url: "https://api.openai.com/v1/audio/transcriptions", auth: "Bearer sk-img", model: "whisper-1", language: null, file: expect.any(Blob) },
+    ]);
+  });
+
+  it("keeps a saved voice key ahead of OpenAI", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ text: "from fish" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const cfg = { openai: { key: "sk-ai" }, tts: { fishKey: "fish-key" } } as AppConfig;
+    expect((await call("POST", "/api/tts/transcribe", {}, cfg, upload(Buffer.from("RIFF")))).answers).toEqual([[200, { text: "from fish" }]]);
+    expect(String((fetchMock.mock.calls[0] as unknown[])[0])).toContain("/v1/asr");
+  });
+
+  it("answers a refused OpenAI key with a 409 and OpenAI's reason", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "Incorrect API key provided" } }), { status: 401 })));
+    const { answers } = await call("POST", "/api/tts/transcribe", {}, { openai: { key: "sk-bad" } } as AppConfig, upload(Buffer.from("RIFF")));
+    expect(answers).toEqual([[409, { error: "OpenAI refused the transcription with the key in Settings (401). Incorrect API key provided" }]]);
+  });
+
   it("hears through ElevenLabs Scribe with the person's own key when no Fish key is saved", async () => {
     const seen: Array<{ url: string; key: string | null; model: unknown; file: unknown }> = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {

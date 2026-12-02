@@ -79,6 +79,32 @@ export function listensHere(capabilities: DesktopCapabilities, config: ConfigSta
   return capabilities.dictation.available && missingListenKey(capabilities, config) === null;
 }
 
+/** An OpenAI API key is saved, in Settings → AI or for images: the server hears dictation through Whisper with it. */
+export function ownOpenAiKey(config: ConfigStatus | null | undefined): boolean {
+  return savedState(keyEntry("openai"), config).configured || savedState(keyEntry("imageOpenai"), config).configured;
+}
+
+/** getUserMedia exists only in a secure context (HTTPS or localhost). */
+const pageCanRecord = () =>
+  globalThis.isSecureContext === true && typeof globalThis.navigator?.mediaDevices?.getUserMedia === "function";
+
+/** A plain browser tab, outside the desktop app, dictates into the message box through the page's own recorder. Calls
+ * keep their own rules: this never makes the browser take turns in a call. */
+export function browserDictation(capabilities: DesktopCapabilities, config: ConfigStatus | null | undefined): boolean {
+  if (capabilities.dictation.reasonCode !== "desktop-app-required" || !pageCanRecord()) return false;
+  return fishListeningReady(config) || (!deepseekHears(config) && ownOpenAiKey(config));
+}
+
+/** Whether the message box can dictate here. */
+export const composerListensHere = (capabilities: DesktopCapabilities, config: ConfigStatus | null | undefined) =>
+  listensHere(capabilities, config) || browserDictation(capabilities, config);
+
+/** The speech bridge the message box dictates through. */
+export function composerSpeechBridge(config: ConfigStatus | null | undefined): SpeechBridge | Window["ogb"] {
+  if (!browserDictation(desktopCapabilitiesNow(), config)) return speechBridge(config);
+  return deepseekHears(config) ? deepseekSpeech : fishSpeech;
+}
+
 /** The note a call shows when the desktop helper stops listening with an error. A call has no text field, so a
  * missing recognizer points only to a key the server hears with, not to Windows voice typing. */
 export function callSpeechEndNote(reason: string | undefined): LocaleKey {
