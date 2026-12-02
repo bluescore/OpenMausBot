@@ -1,0 +1,84 @@
+name: Custom image
+
+# Builds the image this fork deploys from the `custom` branch and pushes it to
+# ghcr.io/<owner>/openmausbot. The daily run first rebases `custom` onto
+# upstream main, only while the repository variable SYNC_UPSTREAM is "true".
+# Pushing rebased commits that touch .github/workflows needs a PAT with
+# Contents and Workflows write in the SYNC_TOKEN secret (GITHUB_TOKEN may not).
+
+on:
+  push:
+    branches: [custom]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      sync:
+        description: "Rebase onto upstream main before building"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: custom-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name != 'schedule' || vars.SYNC_UPSTREAM == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: custom
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Rebase onto upstream
+        id: sync
+        if: github.event_name == 'schedule' || inputs.sync
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/milind-soni/OpenMausBot.git
+          git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git rebase upstream/main
+          git push --force-with-lease origin HEAD:custom
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - id: meta
+        if: steps.sync.outcome == 'skipped' || steps.sync.outputs.changed == 'true'
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openmausbot" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --short=9 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - if: steps.meta.outcome == 'success'
+        uses: docker/setup-buildx-action@v3
+
+      - if: steps.meta.outcome == 'success'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - if: steps.meta.outcome == 'success'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
